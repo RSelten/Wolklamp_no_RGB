@@ -15,6 +15,7 @@ uint8_t gamma8[256];
 TaskHandle_t NetworkTask;
 SemaphoreHandle_t mosfetStateMutex;
 SemaphoreHandle_t starrySkyStateMutex;
+SemaphoreHandle_t starrySkySpeedStateMutex;
 
 // --- Configuration ---
 // MQTT
@@ -36,6 +37,8 @@ const char* TOPIC_MOSFET_COMMAND = "wolklamp/mosfet/set";
 // Sterrenhemel
 const char* TOPIC_STARRY_SKY_STATE = "wolklamp/starrysky/state";
 const char* TOPIC_STARRY_SKY_COMMAND = "wolklamp/starrysky/set";
+const char* TOPIC_STARRY_SKY_SPEED_STATE = "wolklamp/starrysky/speed/state";
+const char* TOPIC_STARRY_SKY_SPEED_COMMAND = "wolklamp/starrysky/speed/set";
 
 // MQTT Topics for 230V input default settings
 const char* TOPIC_DEFAULT_MOSFET_BRIGHTNESS_COMMAND = "wolklamp/config/default_mosfet_brightness/set";
@@ -56,6 +59,7 @@ const char* TOPIC_DEFAULT_STARRY_SKY_BRIGHTNESS_STATE = "wolklamp/config/default
 Adafruit_TLC5947 tlc = Adafruit_TLC5947(TLC_NUM_CHIPS, PIN_TLC_SCLK, PIN_TLC_SIN, PIN_TLC_XLAT);
 bool starry_sky_on = false;
 uint8_t targetStarrySkyBrightness = 0; // Master brightness for starry sky
+uint8_t targetStarrySkySpeed = 50; // Master speed for starry sky animation, 0-100%
 
 // MOSFET Strip PWM
 const int MosfetLedChannel = 0; // Use LEDC channel 0
@@ -123,6 +127,7 @@ void sendMosfetState();
 void sendStarrySkyState();
 void sendDefaultMosfetBrightnessState();
 void sendDefaultStarrySkyBrightnessState();
+void sendStarrySkySpeedState();
 void networkTask(void *pvParameters);
 
 void setup() {
@@ -138,6 +143,7 @@ void setup() {
   // Create mutexes for shared state variables
   mosfetStateMutex = xSemaphoreCreateMutex();
   starrySkyStateMutex = xSemaphoreCreateMutex();
+  starrySkySpeedStateMutex = xSemaphoreCreateMutex();
 
   // Pin modes
   pinMode(PIN_230V_INPUT, INPUT_PULLUP); // Assuming input is active low or requires pullup
@@ -274,11 +280,13 @@ void reconnectMqtt() {
         client.subscribe(TOPIC_STARRY_SKY_COMMAND);
         client.subscribe(TOPIC_DEFAULT_MOSFET_BRIGHTNESS_COMMAND);
         client.subscribe(TOPIC_DEFAULT_STARRY_SKY_BRIGHTNESS_COMMAND);
+        client.subscribe(TOPIC_STARRY_SKY_SPEED_COMMAND);
 
         sendMosfetState();
         sendStarrySkyState();
         sendDefaultMosfetBrightnessState();
         sendDefaultStarrySkyBrightnessState();
+        sendStarrySkySpeedState();
 
       } else {
         Serial.print("failed, rc=");
@@ -374,6 +382,26 @@ void publishMqttDiscovery() {
   String payload_default_starry_sky_brightness;
   serializeJson(doc_default_starry_sky_brightness, payload_default_starry_sky_brightness);
   client.publish(discovery_topic_default_starry_sky_brightness.c_str(), payload_default_starry_sky_brightness.c_str(), true);
+
+  // Starry Sky Speed Discovery (Number entity)
+  StaticJsonDocument<512> doc_starry_sky_speed;
+  doc_starry_sky_speed["name"] = "Sterrenhemel Snelheid";
+  doc_starry_sky_speed["unique_id"] = String(HA_DEVICE_ID) + "_starry_sky_speed";
+  doc_starry_sky_speed["command_topic"] = TOPIC_STARRY_SKY_SPEED_COMMAND;
+  doc_starry_sky_speed["state_topic"] = TOPIC_STARRY_SKY_SPEED_STATE;
+  doc_starry_sky_speed["min"] = 0;
+  doc_starry_sky_speed["max"] = 100;
+  doc_starry_sky_speed["step"] = 1;
+  doc_starry_sky_speed["unit_of_measurement"] = "%";
+  doc_starry_sky_speed["device"] = serialized(deviceJsonString);
+  doc_starry_sky_speed["value_template"] = "{{ value_json.value }}";
+  doc_starry_sky_speed["qos"] = 0;
+  doc_starry_sky_speed["retain"] = true;
+
+  String discovery_topic_starry_sky_speed = String(HA_DISCOVERY_PREFIX) + "/number/" + HA_DEVICE_ID + "_starry_sky_speed/config";
+  String payload_starry_sky_speed;
+  serializeJson(doc_starry_sky_speed, payload_starry_sky_speed);
+  client.publish(discovery_topic_starry_sky_speed.c_str(), payload_starry_sky_speed.c_str(), true);
 }
 
 void mqttCallback(char* topic, byte* payload, unsigned int length) {
@@ -425,6 +453,16 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
       TelnetStream.printf("Default Starry Sky brightness on 230V set to: %d\n", defaultStarrySkyBrightnessOn230V);
       sendDefaultStarrySkyBrightnessState(); // Send updated state
     }
+  }
+  else if (strcmp(topic, TOPIC_STARRY_SKY_SPEED_COMMAND) == 0) {
+    if (xSemaphoreTake(starrySkySpeedStateMutex, portMAX_DELAY) == pdTRUE) {
+      if (doc.containsKey("value")) {
+        targetStarrySkySpeed = doc["value"].as<uint8_t>();
+        TelnetStream.printf("Starry Sky speed set to: %d%%\n", targetStarrySkySpeed);
+      }
+      xSemaphoreGive(starrySkySpeedStateMutex);
+    }
+    sendStarrySkySpeedState(); // Send updated state
   }
 }
 
@@ -510,12 +548,33 @@ void updateStarrySkyState() {
   
   bool on_status;
   uint8_t masterBrightness;
+  uint8_t speed;
+
   if (xSemaphoreTake(starrySkyStateMutex, (TickType_t)5) == pdTRUE) {
     on_status = starry_sky_on;
     masterBrightness = targetStarrySkyBrightness;
     xSemaphoreGive(starrySkyStateMutex);
   } else {
     return; // Could not get mutex
+  }
+  
+  if (xSemaphoreTake(starrySkySpeedStateMutex, (TickType_t)5) == pdTRUE) {
+    speed = targetStarrySkySpeed;
+    xSemaphoreGive(starrySkySpeedStateMutex);
+  } else {
+    return; // Could not get mutex
+  }
+
+  // speed is 0-100. Let's map it to a scaling factor.
+  // 0 -> very slow (long durations), 100 -> very fast (short durations)
+  // At 50 (default), the scaling factor is 1.0
+  // At 0, it's 5.0 (5x slower)
+  // At 100, it's 0.1 (10x faster)
+  float speedScale;
+  if (speed <= 50) {
+    speedScale = map(speed, 0, 50, 500, 100) / 100.0; // from 5.0 down to 1.0
+  } else {
+    speedScale = map(speed, 50, 100, 100, 10) / 100.0; // from 1.0 down to 0.1
   }
 
   if (masterBrightness == 0 || !on_status) {
@@ -530,13 +589,13 @@ void updateStarrySkyState() {
   if (currentTime - lastStarUpdateTime < starUpdateInterval) return;
   lastStarUpdateTime = currentTime;
 
-  // Animation logic (Identical to original)
+  // Animation logic
   for (int i = 0; i < TLC_NUM_CHIPS * 24; i++) {
     Star& star = stars[i];
-    // ... (rest of the animation logic is the same)
+    
     switch (star.phase) {
       case Star::STAR_OFF:
-        if (currentTime - star.phaseStartTime > star.minActiveDuration) {
+        if (currentTime - star.phaseStartTime > (unsigned long)(star.minActiveDuration * speedScale)) {
           star.phase = Star::STAR_FADE_IN;
           star.fadeStartTime = currentTime;
           star.targetBrightness = star.maxBrightnessPWM;
@@ -544,13 +603,14 @@ void updateStarrySkyState() {
         break;
       case Star::STAR_FADE_IN: {
         unsigned long elapsed = currentTime - star.fadeStartTime;
-        if (star.fadeInDuration > 0) { star.currentBrightness = map(elapsed, 0, star.fadeInDuration, star.minBrightnessPWM, star.maxBrightnessPWM); }
+        unsigned long scaledFadeInDuration = (unsigned long)(star.fadeInDuration * speedScale);
+        if (scaledFadeInDuration > 0) { star.currentBrightness = map(elapsed, 0, scaledFadeInDuration, star.minBrightnessPWM, star.maxBrightnessPWM); }
         else { star.currentBrightness = star.maxBrightnessPWM; }
-        if (elapsed >= star.fadeInDuration) { star.currentBrightness = star.maxBrightnessPWM; star.phase = Star::STAR_ON; star.phaseStartTime = currentTime; }
+        if (elapsed >= scaledFadeInDuration) { star.currentBrightness = star.maxBrightnessPWM; star.phase = Star::STAR_ON; star.phaseStartTime = currentTime; }
         break;
       }
       case Star::STAR_ON:
-        if (currentTime - star.phaseStartTime > star.onDuration) {
+        if (currentTime - star.phaseStartTime > (unsigned long)(star.onDuration * speedScale)) {
           star.phase = Star::STAR_FADE_OUT;
           star.fadeStartTime = currentTime;
           star.targetBrightness = star.minBrightnessPWM;
@@ -558,9 +618,10 @@ void updateStarrySkyState() {
         break;
       case Star::STAR_FADE_OUT: {
         unsigned long elapsed = currentTime - star.fadeStartTime;
-        if (star.fadeOutDuration > 0) { star.currentBrightness = map(elapsed, 0, star.fadeOutDuration, star.maxBrightnessPWM, star.minBrightnessPWM); }
+        unsigned long scaledFadeOutDuration = (unsigned long)(star.fadeOutDuration * speedScale);
+        if (scaledFadeOutDuration > 0) { star.currentBrightness = map(elapsed, 0, scaledFadeOutDuration, star.maxBrightnessPWM, star.minBrightnessPWM); }
         else { star.currentBrightness = star.minBrightnessPWM; }
-        if (elapsed >= star.fadeOutDuration) {
+        if (elapsed >= scaledFadeOutDuration) {
           star.currentBrightness = star.minBrightnessPWM;
           star.phase = Star::STAR_OFF;
           star.phaseStartTime = currentTime;
@@ -625,10 +686,41 @@ void sendDefaultMosfetBrightnessState() {
 }
 
 void sendDefaultStarrySkyBrightnessState() {
+
   if (WiFi.status() != WL_CONNECTED) return;
+
   StaticJsonDocument<64> doc;
+
   doc["value"] = defaultStarrySkyBrightnessOn230V;
+
   String payload;
+
   serializeJson(doc, payload);
+
   client.publish(TOPIC_DEFAULT_STARRY_SKY_BRIGHTNESS_STATE, payload.c_str(), true);
+
+}
+
+
+
+void sendStarrySkySpeedState() {
+
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  if (xSemaphoreTake(starrySkySpeedStateMutex, (TickType_t)10) == pdTRUE) {
+
+    StaticJsonDocument<64> doc;
+
+    doc["value"] = targetStarrySkySpeed;
+
+    String payload;
+
+    serializeJson(doc, payload);
+
+    client.publish(TOPIC_STARRY_SKY_SPEED_STATE, payload.c_str(), true);
+
+    xSemaphoreGive(starrySkySpeedStateMutex);
+
+  }
+
 }
