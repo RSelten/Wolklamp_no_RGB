@@ -2,7 +2,6 @@
 #include <WiFi.h>
 #include <WiFiManager.h>
 #include <PubSubClient.h>
-#include <NeoPixelBus.h>
 #include <Adafruit_TLC5947.h>
 #include <ArduinoJson.h> // For MQTT JSON parsing
 #include <ArduinoOTA.h> // For OTA updates
@@ -12,17 +11,8 @@
 const float GAMMA = 2.8;
 uint8_t gamma8[256];
 
-// --- Smart Power Limiting ---
-// To limit total current to ~800mA.
-// Max current (7.2A) is at R=G=B=W=255. The sum of channel values after brightness is 1020.
-// The desired current is 800mA.
-// Scaling factor = 800 / 7200 = 1/9.
-// Max channel sum = 1020 * (1/9) = 113.3. We'll use 113.
-const int MAX_TOTAL_CHANNEL_VALUE = 113;
-
 // --- Task and Mutex Handles ---
 TaskHandle_t NetworkTask;
-SemaphoreHandle_t rgbwStateMutex;
 SemaphoreHandle_t mosfetStateMutex;
 SemaphoreHandle_t starrySkyStateMutex;
 
@@ -40,9 +30,6 @@ const char* HA_DEVICE_NAME = "Wolklamp";
 const char* HA_DEVICE_ID = "wolklamp_esp32_s3"; // Unique ID for the device
 
 // MQTT Topics
-// Wolk Kleur (RGBW Strip)
-const char* TOPIC_RGBW_STATE = "wolklamp/rgbw/state";
-const char* TOPIC_RGBW_COMMAND = "wolklamp/rgbw/set";
 // Wolk Wit (Mosfet Strip)
 const char* TOPIC_MOSFET_STATE = "wolklamp/mosfet/state";
 const char* TOPIC_MOSFET_COMMAND = "wolklamp/mosfet/set";
@@ -51,29 +38,18 @@ const char* TOPIC_STARRY_SKY_STATE = "wolklamp/starrysky/state";
 const char* TOPIC_STARRY_SKY_COMMAND = "wolklamp/starrysky/set";
 
 // MQTT Topics for 230V input default settings
-const char* TOPIC_DEFAULT_RGBW_BRIGHTNESS_COMMAND = "wolklamp/config/default_rgbw_brightness/set";
-const char* TOPIC_DEFAULT_RGBW_BRIGHTNESS_STATE = "wolklamp/config/default_rgbw_brightness/state";
-const char* TOPIC_DEFAULT_RGBW_COLOR_COMMAND = "wolklamp/config/default_rgbw_color/set";
 const char* TOPIC_DEFAULT_MOSFET_BRIGHTNESS_COMMAND = "wolklamp/config/default_mosfet_brightness/set";
 const char* TOPIC_DEFAULT_MOSFET_BRIGHTNESS_STATE = "wolklamp/config/default_mosfet_brightness/state";
 const char* TOPIC_DEFAULT_STARRY_SKY_BRIGHTNESS_COMMAND = "wolklamp/config/default_starry_sky_brightness/set";
 const char* TOPIC_DEFAULT_STARRY_SKY_BRIGHTNESS_STATE = "wolklamp/config/default_starry_sky_brightness/state";
 
 // Pin Definitions
-#define PIN_RGBW_STRIP      2   // IO2 = Output SK6812 RGBW strip 120 leds
 #define PIN_MOSFET_STRIP    9   // IO9 = Output Mosfet led strip
 #define PIN_TLC_SIN         14  // IO14 = TLC5947 SIN
 #define PIN_TLC_SCLK        21  // IO21 = TLC5947 SCLK
 #define PIN_TLC_BLANK       47  // IO47 = TLC5947 BLANK
 #define PIN_TLC_XLAT        48  // IO48 = TLC5947 XLAT
 #define PIN_230V_INPUT      10  // IO10 = 230V input 1
-
-// RGBW Strip
-const uint16_t PixelCount = 120; // this is for 120 pixels
-NeoPixelBus<NeoGrbwFeature, Neo800KbpsMethod> strip(PixelCount, PIN_RGBW_STRIP);
-bool rgbw_on = false;
-RgbwColor targetRgbwColor(0, 0, 0, 0); // Target color
-uint8_t targetRgbwBrightness = 0;      // Target brightness
 
 // TLC5947 Starry Sky
 #define TLC_NUM_CHIPS   1    // One TLC5947 chip for 24 channels
@@ -89,16 +65,8 @@ bool mosfet_on = false;
 uint8_t targetMosfetBrightness = 0; // Brightness for MOSFET strip
 
 // Default settings for 230V input trigger
-uint8_t defaultRgbwBrightnessOn230V = 255; // Initial max brightness
-RgbwColor defaultRgbwColorOn230V(255, 255, 255, 255); // Initial white color
 uint8_t defaultMosfetBrightnessOn230V = 255; // Initial max brightness
 uint8_t defaultStarrySkyBrightnessOn230V = 255; // Initial max brightness
-
-// RGBW Strip Fading
-RgbwColor currentRgbwDisplayColor(0, 0, 0, 0); // What is currently displayed
-uint8_t currentRgbwDisplayBrightness = 0;      // What is currently displayed
-unsigned long lastRgbwUpdateTime = 0;
-const unsigned long rgbwFadeDuration = 1000; // 1 second fade duration
 
 // MOSFET Strip Fading
 uint8_t currentMosfetDisplayBrightness = 0; // What is currently displayed
@@ -114,7 +82,7 @@ bool is230vAbsent = false; // Flag to track if 230V input is currently absent
 unsigned long input230vAbsentStartTime = 0; // Timestamp when 230V input went absent
 
 // Light Source Toggle State
-enum LightSource { MOSFET_STRIP, RGBW_STRIP, STARRY_SKY, NONE };
+enum LightSource { MOSFET_STRIP, STARRY_SKY, NONE };
 LightSource currentActiveLightSource = NONE;
 
 // Starry Sky Animation
@@ -149,13 +117,10 @@ void reconnectMqtt();
 void mqttCallback(char* topic, byte* payload, unsigned int length);
 void publishMqttDiscovery();
 void handle230VInput();
-void updateRgbwStripState();
 void updateMosfetStripState();
 void updateStarrySkyState();
-void sendRgbwState();
 void sendMosfetState();
 void sendStarrySkyState();
-void sendDefaultRgbwBrightnessState();
 void sendDefaultMosfetBrightnessState();
 void sendDefaultStarrySkyBrightnessState();
 void networkTask(void *pvParameters);
@@ -171,16 +136,11 @@ void setup() {
   Serial.println("\nStarting Wolklamp ESP32-S3 - Core 0");
 
   // Create mutexes for shared state variables
-  rgbwStateMutex = xSemaphoreCreateMutex();
   mosfetStateMutex = xSemaphoreCreateMutex();
   starrySkyStateMutex = xSemaphoreCreateMutex();
 
   // Pin modes
   pinMode(PIN_230V_INPUT, INPUT_PULLUP); // Assuming input is active low or requires pullup
-
-  // Initialize RGBW strip
-  strip.Begin();
-  strip.Show(); // Initialize all pixels to 'off'
 
   // Initialize TLC5947
   tlc.begin();
@@ -277,7 +237,6 @@ void networkTask(void *pvParameters) {
 // Core 0: Handles lights and physical inputs
 void loop() {
   handle230VInput();
-  updateRgbwStripState();
   updateMosfetStripState();
   updateStarrySkyState();
   
@@ -311,18 +270,13 @@ void reconnectMqtt() {
         TelnetStream.println("MQTT connected");
         publishMqttDiscovery();
 
-        client.subscribe(TOPIC_RGBW_COMMAND);
         client.subscribe(TOPIC_MOSFET_COMMAND);
         client.subscribe(TOPIC_STARRY_SKY_COMMAND);
-        client.subscribe(TOPIC_DEFAULT_RGBW_BRIGHTNESS_COMMAND);
-        client.subscribe(TOPIC_DEFAULT_RGBW_COLOR_COMMAND);
         client.subscribe(TOPIC_DEFAULT_MOSFET_BRIGHTNESS_COMMAND);
         client.subscribe(TOPIC_DEFAULT_STARRY_SKY_BRIGHTNESS_COMMAND);
 
-        sendRgbwState();
         sendMosfetState();
         sendStarrySkyState();
-        sendDefaultRgbwBrightnessState();
         sendDefaultMosfetBrightnessState();
         sendDefaultStarrySkyBrightnessState();
 
@@ -346,24 +300,6 @@ void publishMqttDiscovery() {
   Serial.println("Publishing MQTT Discovery Messages");
   String deviceJsonString;
   serializeJson(deviceDoc, deviceJsonString);
-
-  StaticJsonDocument<1024> doc_rgbw;
-  doc_rgbw["name"] = "Wolk Kleur";
-  doc_rgbw["unique_id"] = String(HA_DEVICE_ID) + "_rgbw";
-  doc_rgbw["state_topic"] = TOPIC_RGBW_STATE;
-  doc_rgbw["command_topic"] = TOPIC_RGBW_COMMAND;
-  doc_rgbw["schema"] = "json";
-  doc_rgbw["color_mode"] = true;
-  doc_rgbw["supported_color_modes"][0] = "rgbw";
-  doc_rgbw["brightness"] = true;
-  doc_rgbw["qos"] = 0;
-  doc_rgbw["retain"] = true;
-  doc_rgbw["device"] = serialized(deviceJsonString);
-
-  String discovery_topic_rgbw = String(HA_DISCOVERY_PREFIX) + "/light/" + HA_DEVICE_ID + "_rgbw/config";
-  String payload_rgbw;
-  serializeJson(doc_rgbw, payload_rgbw);
-  client.publish(discovery_topic_rgbw.c_str(), payload_rgbw.c_str(), true);
 
   StaticJsonDocument<1024> doc_mosfet;
   doc_mosfet["name"] = "Wolk Wit";
@@ -398,26 +334,6 @@ void publishMqttDiscovery() {
   String payload_starrysky;
   serializeJson(doc_starrysky, payload_starrysky);
   client.publish(discovery_topic_starrysky.c_str(), payload_starrysky.c_str(), true);
-
-  // Default RGBW Brightness Discovery (Number entity)
-  StaticJsonDocument<512> doc_default_rgbw_brightness;
-  doc_default_rgbw_brightness["name"] = "Default RGBW Helderheid";
-  doc_default_rgbw_brightness["unique_id"] = String(HA_DEVICE_ID) + "_default_rgbw_brightness";
-  doc_default_rgbw_brightness["command_topic"] = TOPIC_DEFAULT_RGBW_BRIGHTNESS_COMMAND;
-  doc_default_rgbw_brightness["state_topic"] = TOPIC_DEFAULT_RGBW_BRIGHTNESS_STATE;
-  doc_default_rgbw_brightness["min"] = 0;
-  doc_default_rgbw_brightness["max"] = 255;
-  doc_default_rgbw_brightness["step"] = 1;
-  doc_default_rgbw_brightness["unit_of_measurement"] = "%";
-  doc_default_rgbw_brightness["device"] = serialized(deviceJsonString);
-  doc_default_rgbw_brightness["value_template"] = "{{ value_json.value }}";
-  doc_default_rgbw_brightness["qos"] = 0;
-  doc_default_rgbw_brightness["retain"] = true;
-
-  String discovery_topic_default_rgbw_brightness = String(HA_DISCOVERY_PREFIX) + "/number/" + HA_DEVICE_ID + "_default_rgbw_brightness/config";
-  String payload_default_rgbw_brightness;
-  serializeJson(doc_default_rgbw_brightness, payload_default_rgbw_brightness);
-  client.publish(discovery_topic_default_rgbw_brightness.c_str(), payload_default_rgbw_brightness.c_str(), true);
 
   // Default MOSFET Brightness Discovery (Number entity)
   StaticJsonDocument<512> doc_default_mosfet_brightness;
@@ -479,21 +395,7 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
     return;
   }
 
-  if (strcmp(topic, TOPIC_RGBW_COMMAND) == 0) {
-    if (xSemaphoreTake(rgbwStateMutex, portMAX_DELAY) == pdTRUE) {
-      if (doc.containsKey("state")) { rgbw_on = (strcmp(doc["state"], "ON") == 0); }
-      if (doc.containsKey("brightness")) { targetRgbwBrightness = doc["brightness"].as<uint8_t>(); }
-      if (doc.containsKey("color")) {
-        targetRgbwColor.R = doc["color"]["r"].as<uint8_t>();
-        targetRgbwColor.G = doc["color"]["g"].as<uint8_t>();
-        targetRgbwColor.B = doc["color"]["b"].as<uint8_t>();
-        if (doc["color"].containsKey("w")) { targetRgbwColor.W = doc["color"]["w"].as<uint8_t>(); }
-      }
-      xSemaphoreGive(rgbwStateMutex);
-    }
-    sendRgbwState();
-  }
-  else if (strcmp(topic, TOPIC_MOSFET_COMMAND) == 0) {
+  if (strcmp(topic, TOPIC_MOSFET_COMMAND) == 0) {
     if (xSemaphoreTake(mosfetStateMutex, portMAX_DELAY) == pdTRUE) {
       if (doc.containsKey("state")) { mosfet_on = (strcmp(doc["state"], "ON") == 0); }
       if (doc.containsKey("brightness")) { targetMosfetBrightness = doc["brightness"].as<uint8_t>(); }
@@ -510,14 +412,6 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
     sendStarrySkyState();
   }
   // Default settings do not need mutex as they are only written from MQTT and read in the main loop on state changes
-  else if (strcmp(topic, TOPIC_DEFAULT_RGBW_BRIGHTNESS_COMMAND) == 0) {
-    if (doc.containsKey("value")) { // Changed from "brightness" to "value" for number entity
-      defaultRgbwBrightnessOn230V = doc["value"].as<uint8_t>();
-      TelnetStream.printf("Default RGBW brightness on 230V set to: %d\n", defaultRgbwBrightnessOn230V);
-      sendDefaultRgbwBrightnessState(); // Send updated state
-    }
-  }
-  else if (strcmp(topic, TOPIC_DEFAULT_RGBW_COLOR_COMMAND) == 0) { if (doc.containsKey("color")) { defaultRgbwColorOn230V.R = doc["color"]["r"].as<uint8_t>(); defaultRgbwColorOn230V.G = doc["color"]["g"].as<uint8_t>(); defaultRgbwColorOn230V.B = doc["color"]["b"].as<uint8_t>(); if (doc["color"].containsKey("w")) { defaultRgbwColorOn230V.W = doc["color"]["w"].as<uint8_t>(); } } }
   else if (strcmp(topic, TOPIC_DEFAULT_MOSFET_BRIGHTNESS_COMMAND) == 0) {
     if (doc.containsKey("value")) { // Changed from "brightness" to "value" for number entity
       defaultMosfetBrightnessOn230V = doc["value"].as<uint8_t>();
@@ -540,21 +434,18 @@ void handle230VInput() {
   if ((millis() - lastButtonPressTime) > debounceDelay) {
     if (reading != buttonState) {
       buttonState = reading;
-      if (xSemaphoreTake(rgbwStateMutex, portMAX_DELAY) == pdTRUE &&
-          xSemaphoreTake(mosfetStateMutex, portMAX_DELAY) == pdTRUE &&
+      if (xSemaphoreTake(mosfetStateMutex, portMAX_DELAY) == pdTRUE &&
           xSemaphoreTake(starrySkyStateMutex, portMAX_DELAY) == pdTRUE) {
         
         if (buttonState == HIGH) { // Power off
           is230vAbsent = true;
           input230vAbsentStartTime = millis();
-          rgbw_on = false;
           mosfet_on = false;
           starry_sky_on = false;
         } else { // Power on
           is230vAbsent = false;
           bool longPressDetected = (millis() - input230vAbsentStartTime) > 2000;
           if (longPressDetected) {
-            rgbw_on = false;
             starry_sky_on = false;
             mosfet_on = true; targetMosfetBrightness = defaultMosfetBrightnessOn230V;
             currentActiveLightSource = MOSFET_STRIP;
@@ -562,17 +453,12 @@ void handle230VInput() {
             switch (currentActiveLightSource) {
               case NONE:
               case STARRY_SKY:
-                rgbw_on = false; starry_sky_on = false;
+                starry_sky_on = false;
                 mosfet_on = true; targetMosfetBrightness = defaultMosfetBrightnessOn230V;
                 currentActiveLightSource = MOSFET_STRIP;
                 break;
               case MOSFET_STRIP:
-                mosfet_on = false; starry_sky_on = false;
-                rgbw_on = true; targetRgbwBrightness = defaultRgbwBrightnessOn230V; targetRgbwColor = defaultRgbwColorOn230V;
-                currentActiveLightSource = RGBW_STRIP;
-                break;
-              case RGBW_STRIP:
-                mosfet_on = false; rgbw_on = false;
+                mosfet_on = false;
                 starry_sky_on = true; targetStarrySkyBrightness = defaultStarrySkyBrightnessOn230V;
                 currentActiveLightSource = STARRY_SKY;
                 break;
@@ -581,107 +467,13 @@ void handle230VInput() {
         }
         xSemaphoreGive(starrySkyStateMutex);
         xSemaphoreGive(mosfetStateMutex);
-        xSemaphoreGive(rgbwStateMutex);
       }
     }
   }
   lastButtonState = reading;
 }
 
-void updateRgbwStripState() {
-  unsigned long currentTime = millis();
-  if (currentTime - lastRgbwUpdateTime < 10) return;
-  lastRgbwUpdateTime = currentTime;
 
-  bool on_status;
-  RgbwColor finalTargetColor;
-  uint8_t finalTargetBrightness;
-
-  if (xSemaphoreTake(rgbwStateMutex, (TickType_t)5) == pdTRUE) {
-    on_status = rgbw_on;
-    finalTargetColor = on_status ? targetRgbwColor : RgbwColor(0);
-    finalTargetBrightness = on_status ? targetRgbwBrightness : 0;
-    xSemaphoreGive(rgbwStateMutex);
-  } else {
-    return; // Could not get mutex, skip update
-  }
-
-  if (currentRgbwDisplayBrightness == finalTargetBrightness && currentRgbwDisplayColor == finalTargetColor) return;
-
-  // Fading logic...
-  if (currentRgbwDisplayBrightness != finalTargetBrightness) {
-      if (finalTargetBrightness > currentRgbwDisplayBrightness) {
-          currentRgbwDisplayBrightness = min((float)finalTargetBrightness, (float)(currentRgbwDisplayBrightness + (256.0 / (rgbwFadeDuration / 10.0))));
-      } else {
-          currentRgbwDisplayBrightness = max((float)finalTargetBrightness, (float)(currentRgbwDisplayBrightness - (256.0 / (rgbwFadeDuration / 10.0))));
-      }
-  }
-
-  // Calculate step for color components
-  if (currentRgbwDisplayColor.R != finalTargetColor.R) {
-      if (finalTargetColor.R > currentRgbwDisplayColor.R) {
-          currentRgbwDisplayColor.R = min((float)finalTargetColor.R, (float)(currentRgbwDisplayColor.R + (256.0 / (rgbwFadeDuration / 10.0))));
-      } else {
-          currentRgbwDisplayColor.R = max((float)finalTargetColor.R, (float)(currentRgbwDisplayColor.R - (256.0 / (rgbwFadeDuration / 10.0))));
-      }
-  }
-  if (currentRgbwDisplayColor.G != finalTargetColor.G) {
-      if (finalTargetColor.G > currentRgbwDisplayColor.G) {
-          currentRgbwDisplayColor.G = min((float)finalTargetColor.G, (float)(currentRgbwDisplayColor.G + (256.0 / (rgbwFadeDuration / 10.0))));
-      } else {
-          currentRgbwDisplayColor.G = max((float)finalTargetColor.G, (float)(currentRgbwDisplayColor.G - (256.0 / (rgbwFadeDuration / 10.0))));
-      }
-  }
-  if (currentRgbwDisplayColor.B != finalTargetColor.B) {
-      if (finalTargetColor.B > currentRgbwDisplayColor.B) {
-          currentRgbwDisplayColor.B = min((float)finalTargetColor.B, (float)(currentRgbwDisplayColor.B + (256.0 / (rgbwFadeDuration / 10.0))));
-      } else {
-          currentRgbwDisplayColor.B = max((float)finalTargetColor.B, (float)(currentRgbwDisplayColor.B - (256.0 / (rgbwFadeDuration / 10.0))));
-      }
-  }
-  if (currentRgbwDisplayColor.W != finalTargetColor.W) {
-      if (finalTargetColor.W > currentRgbwDisplayColor.W) {
-          currentRgbwDisplayColor.W = min((float)finalTargetColor.W, (float)(currentRgbwDisplayColor.W + (256.0 / (rgbwFadeDuration / 10.0))));
-      } else {
-          currentRgbwDisplayColor.W = max((float)finalTargetColor.W, (float)(currentRgbwDisplayColor.W - (256.0 / (rgbwFadeDuration / 10.0))));
-      }
-  }
-
-  RgbwColor appliedColor = currentRgbwDisplayColor;
-  uint8_t appliedBrightness = currentRgbwDisplayBrightness;
-
-  appliedColor.R = map(appliedColor.R, 0, 255, 0, appliedBrightness);
-  appliedColor.G = map(appliedColor.G, 0, 255, 0, appliedBrightness);
-  appliedColor.B = map(appliedColor.B, 0, 255, 0, appliedBrightness);
-  appliedColor.W = map(appliedColor.W, 0, 255, 0, appliedBrightness);
-
-  // --- Smart Power Limiting ---
-  int totalValue = appliedColor.R + appliedColor.G + appliedColor.B + appliedColor.W;
-  if (totalValue > MAX_TOTAL_CHANNEL_VALUE) {
-    float scale = (float)MAX_TOTAL_CHANNEL_VALUE / (float)totalValue;
-    appliedColor.R = (uint8_t)(appliedColor.R * scale);
-    appliedColor.G = (uint8_t)(appliedColor.G * scale);
-    appliedColor.B = (uint8_t)(appliedColor.B * scale);
-    appliedColor.W = (uint8_t)(appliedColor.W * scale);
-  }
-
-  // Apply Gamma Correction
-  appliedColor.R = gamma8[appliedColor.R];
-  appliedColor.G = gamma8[appliedColor.G];
-  appliedColor.B = gamma8[appliedColor.B];
-  appliedColor.W = gamma8[appliedColor.W];
-
-  for (uint16_t i = 0; i < PixelCount; i++) strip.SetPixelColor(i, appliedColor);
-  strip.Show();
-
-  if (currentRgbwDisplayBrightness == finalTargetBrightness &&
-      currentRgbwDisplayColor.R == finalTargetColor.R &&
-      currentRgbwDisplayColor.G == finalTargetColor.G &&
-      currentRgbwDisplayColor.B == finalTargetColor.B &&
-      currentRgbwDisplayColor.W == finalTargetColor.W) {
-      sendRgbwState();
-  }
-}
 
 void updateMosfetStripState() {
   unsigned long currentTime = millis();
@@ -793,23 +585,7 @@ void updateStarrySkyState() {
   tlc.write();
 }
 
-void sendRgbwState() {
-  if (WiFi.status() != WL_CONNECTED) return;
-  if (xSemaphoreTake(rgbwStateMutex, (TickType_t)10) == pdTRUE) {
-    StaticJsonDocument<256> doc;
-    doc["state"] = rgbw_on ? "ON" : "OFF";
-    doc["brightness"] = targetRgbwBrightness;
-    JsonObject color = doc.createNestedObject("color");
-    color["r"] = targetRgbwColor.R;
-    color["g"] = targetRgbwColor.G;
-    color["b"] = targetRgbwColor.B;
-    color["w"] = targetRgbwColor.W;
-    String payload;
-    serializeJson(doc, payload);
-    client.publish(TOPIC_RGBW_STATE, payload.c_str(), true);
-    xSemaphoreGive(rgbwStateMutex);
-  }
-}
+
 
 void sendMosfetState() {
   if (WiFi.status() != WL_CONNECTED) return;
@@ -837,14 +613,7 @@ void sendStarrySkyState() {
   }
 }
 
-void sendDefaultRgbwBrightnessState() {
-  if (WiFi.status() != WL_CONNECTED) return;
-  StaticJsonDocument<64> doc;
-  doc["value"] = defaultRgbwBrightnessOn230V;
-  String payload;
-  serializeJson(doc, payload);
-  client.publish(TOPIC_DEFAULT_RGBW_BRIGHTNESS_STATE, payload.c_str(), true);
-}
+
 
 void sendDefaultMosfetBrightnessState() {
   if (WiFi.status() != WL_CONNECTED) return;
